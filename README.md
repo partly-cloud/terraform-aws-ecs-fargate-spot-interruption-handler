@@ -20,7 +20,6 @@ module "spot_interruption_handler" {
   source  = "partly-cloud/ecs-fargate-spot-interruption-handler/aws"
   version = "~> 0.1"
 
-  name         = "web-spot-interruption"
   cluster_arn  = aws_ecs_cluster.main.arn
   service_name = aws_ecs_service.web.name
 
@@ -74,7 +73,7 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 
 | Name | Description | Type | Default |
 | ---- | ----------- | ---- | ------- |
-| `name` | Name of the Lambda function, its IAM role and log group, and prefix of the EventBridge rules | `string` | required |
+| `name` | Name of the Lambda function, its IAM role and log group, and prefix of the EventBridge rules. Set it when the default is longer than 54 characters (service names over 28 characters) | `string` | `"<service_name>-spot-interruption-handler"` |
 | `cluster_arn` | ARN of the ECS cluster | `string` | required |
 | `service_name` | Name of the ECS service | `string` | required |
 | `normal_capacity_provider_strategy` | Strategy the service normally runs with, restored by the scheduled revert | `list(object({ capacity_provider = string, weight = number, base = optional(number, 0) }))` | `FARGATE_SPOT` weight 100 base 1, `FARGATE` weight 0 |

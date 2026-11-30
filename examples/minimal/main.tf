@@ -8,7 +8,6 @@ provider "aws" {
 module "spot_interruption_handler" {
   source = "../.."
 
-  name         = "${var.service_name}-spot-interruption"
   cluster_arn  = var.cluster_arn
   service_name = var.service_name
 }

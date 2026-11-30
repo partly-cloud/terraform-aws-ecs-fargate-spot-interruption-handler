@@ -1,9 +1,10 @@
 variable "name" {
-  description = "Name of the Lambda function, its IAM role and log group, and prefix of the EventBridge rules."
+  description = "Name of the Lambda function, its IAM role and log group, and prefix of the EventBridge rules. Defaults to \"<service_name>-spot-interruption-handler\"."
   type        = string
+  default     = null
 
   validation {
-    condition     = can(regex("^[A-Za-z0-9_-]{1,54}$", var.name))
+    condition     = var.name == null || can(regex("^[A-Za-z0-9_-]{1,54}$", var.name))
     error_message = "name must be 1 to 54 letters, digits, hyphens or underscores (EventBridge rule names add up to 10 characters)."
   }
 }

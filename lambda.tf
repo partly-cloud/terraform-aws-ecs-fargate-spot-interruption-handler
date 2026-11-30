@@ -1,7 +1,7 @@
 # Lambda function that handles the task stop events and the scheduled revert and verify runs
 
 resource "aws_cloudwatch_log_group" "handler" {
-  name              = "/aws/lambda/${var.name}"
+  name              = "/aws/lambda/${local.name}"
   retention_in_days = var.log_retention_in_days
   kms_key_id        = var.log_kms_key_id
   tags              = var.tags
@@ -10,7 +10,7 @@ resource "aws_cloudwatch_log_group" "handler" {
 # The package is prebuilt and committed (scripts/build-handler-zip.py), so a saved plan can be applied in
 # another job or on another machine, where a zip built at plan time would be missing
 resource "aws_lambda_function" "handler" {
-  function_name    = var.name
+  function_name    = local.name
   description      = "Fargate Spot interruption handler for ECS service ${var.service_name}"
   role             = aws_iam_role.handler.arn
   handler          = "index.handler"
