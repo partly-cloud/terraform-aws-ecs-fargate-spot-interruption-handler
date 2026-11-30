@@ -53,3 +53,6 @@ __pycache__/
 
 # Lock files of the module and examples: a module does not pin provider versions for its callers
 .terraform.lock.hcl
+
+# Test reports (CTRF) written by the PR workflow and local runs
+ctrf/
