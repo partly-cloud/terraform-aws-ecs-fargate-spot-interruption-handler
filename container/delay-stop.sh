@@ -3,8 +3,9 @@
 #
 # usage: delay-stop.sh <seconds> <command> [args...]
 #
-# The command runs as a child process. When this script receives SIGTERM, SIGINT or SIGWINCH (one of them is
-# normally the image's STOPSIGNAL), the command keeps running for <seconds>, and then gets the same signal.
+# The command runs as a child process. When this script receives SIGTERM, SIGINT, SIGQUIT or SIGWINCH (one of
+# them is normally the image's STOPSIGNAL: SIGTERM by default, SIGQUIT for nginx, SIGWINCH for Apache httpd),
+# the command keeps running for <seconds>, and then gets the same signal.
 # The exit status is the command's own. A second stop signal does not restart the delay. When the command
 # exits by itself during the delay, the script exits at once with its status.
 #
@@ -13,8 +14,8 @@
 # the platform kills the container when it runs out, delay or not. Keep <seconds> plus the command's own
 # shutdown time below it.
 #
-# SIGINT is forwarded as SIGTERM, because a background job of a non-interactive shell ignores SIGINT. Signals
-# other than the three stop signals are not forwarded. A delay of 0 runs the command with exec.
+# Signals other than these four are not forwarded. As PID 1 the script ignores every signal it does not trap, so
+# an image with another STOPSIGNAL is stopped only by the stop timeout. A delay of 0 runs the command with exec.
 set -e
 
 if [ "$#" -lt 2 ]; then
@@ -35,6 +36,9 @@ if [ "$delay" = "0" ]; then
     exec "$@"
 fi
 
+# Job control, so the command does not start with SIGINT and SIGQUIT ignored, as background jobs of a
+# non-interactive shell otherwise do. It then gets every forwarded signal with its normal disposition.
+set -m
 "$@" &
 child=$!
 stop_signal=""
@@ -45,6 +49,7 @@ stop_forwarded=0
 # the exit status of the command itself.
 trap '[ -n "$stop_signal" ] || stop_signal=TERM' TERM
 trap '[ -n "$stop_signal" ] || stop_signal=INT' INT
+trap '[ -n "$stop_signal" ] || stop_signal=QUIT' QUIT
 trap '[ -n "$stop_signal" ] || stop_signal=WINCH' WINCH
 
 echo "delay-stop: started '$1' (pid ${child}), stop signals are forwarded after ${delay}s"
@@ -57,10 +62,8 @@ while kill -0 "$child" 2>/dev/null; do
     fi
     if [ "$stop_deadline" != "0" ] && [ "$stop_forwarded" = "0" ] && [ "$SECONDS" -ge "$stop_deadline" ]; then
         stop_forwarded=1
-        forward="$stop_signal"
-        [ "$forward" = "INT" ] && forward=TERM
-        echo "delay-stop: forwarding SIG${forward}"
-        kill -s "$forward" "$child" 2>/dev/null || true
+        echo "delay-stop: forwarding SIG${stop_signal}"
+        kill -s "$stop_signal" "$child" 2>/dev/null || true
     fi
     # One second step. A trapped signal ends the wait at once, so a stop signal is noticed immediately.
     sleep 1 &

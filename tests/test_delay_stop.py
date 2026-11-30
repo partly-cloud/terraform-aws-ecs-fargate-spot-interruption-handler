@@ -27,12 +27,10 @@ def finish(process, timeout=15):
     return process.returncode, output
 
 
-@pytest.mark.parametrize('stop_signal', [signal.SIGTERM, signal.SIGWINCH])
+@pytest.mark.parametrize('stop_signal', [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT, signal.SIGWINCH])
 def test_forwards_the_received_signal_after_the_delay(stop_signal):
-    if stop_signal == signal.SIGWINCH:
-        child = ['bash', '-c', 'trap "echo got WINCH; exit 0" WINCH; echo ready; while :; do sleep 0.1; done']
-    else:
-        child = CHILD
+    name = stop_signal.name[3:]
+    child = ['bash', '-c', f'trap "echo got {name}; exit 0" {name}; echo ready; while :; do sleep 0.1; done']
     process = start(2, child)
     sent = time.monotonic()
     process.send_signal(stop_signal)
@@ -40,25 +38,20 @@ def test_forwards_the_received_signal_after_the_delay(stop_signal):
     elapsed = time.monotonic() - sent
     assert code == 0
     assert f'got {stop_signal.name[3:]}' in output
+    # At least the delay, and at most about 2 s more (the wrapper counts whole seconds)
     assert 2 <= elapsed < 5, elapsed
 
 
-def test_sigint_is_forwarded_as_sigterm():
-    process = start(1)
-    process.send_signal(signal.SIGINT)
-    code, output = finish(process)
-    assert code == 0
-    assert 'got TERM' in output
-
-
 def test_a_second_signal_does_not_restart_the_delay():
+    # The wrapper counts whole seconds: a delay of 3 s forwards after 4 to 5 s. A restart at the second
+    # signal (2.5 s) would forward after at least 6.5 s.
     process = start(3)
     sent = time.monotonic()
     process.send_signal(signal.SIGTERM)
-    time.sleep(1.5)
+    time.sleep(2.5)
     process.send_signal(signal.SIGTERM)
     finish(process)
-    assert time.monotonic() - sent < 5.5
+    assert time.monotonic() - sent < 6.2
 
 
 def test_the_command_keeps_running_during_the_delay():
