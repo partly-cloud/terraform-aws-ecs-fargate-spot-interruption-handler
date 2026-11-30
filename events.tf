@@ -3,7 +3,7 @@
 # Every task of the service that is being stopped. The handler decides whether the stop is a Spot
 # interruption. The first event of an interruption has lastStatus DEACTIVATING and is the notice itself.
 resource "aws_cloudwatch_event_rule" "task_stop" {
-  name        = "${var.name}-task-stop"
+  name        = "${local.name}-task-stop"
   description = "Task stops of ECS service ${var.service_name}, for the Spot interruption handler"
 
   event_pattern = jsonencode({
@@ -20,14 +20,14 @@ resource "aws_cloudwatch_event_rule" "task_stop" {
 }
 
 resource "aws_cloudwatch_event_rule" "revert" {
-  name                = "${var.name}-revert"
+  name                = "${local.name}-revert"
   description         = "Revert ECS service ${var.service_name} to its normal capacity provider strategy"
   schedule_expression = local.revert_schedule
   tags                = var.tags
 }
 
 resource "aws_cloudwatch_event_rule" "verify" {
-  name                = "${var.name}-verify"
+  name                = "${local.name}-verify"
   description         = "Roll a stuck deployment of ECS service ${var.service_name} back to the fallback strategy"
   schedule_expression = local.verify_schedule
   tags                = var.tags

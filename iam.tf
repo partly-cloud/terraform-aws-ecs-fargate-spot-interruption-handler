@@ -1,7 +1,7 @@
 # IAM role of the Lambda function, scoped to the service, its tasks, the log group, the target groups and the SNS topic
 
 resource "aws_iam_role" "handler" {
-  name                 = var.name
+  name                 = local.name
   permissions_boundary = var.role_permissions_boundary
 
   assume_role_policy = jsonencode({
@@ -14,6 +14,13 @@ resource "aws_iam_role" "handler" {
   })
 
   tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[A-Za-z0-9_-]{1,54}$", local.name))
+      error_message = "The default name \"${local.name}\" is longer than 54 characters or has characters other than letters, digits, hyphens and underscores. Set name explicitly."
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "handler" {

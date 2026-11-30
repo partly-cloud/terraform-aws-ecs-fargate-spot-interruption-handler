@@ -1,4 +1,6 @@
 locals {
+  name = coalesce(var.name, "${var.service_name}-spot-interruption-handler")
+
   # arn:<partition>:ecs:<region>:<account>:cluster/<name>
   cluster_arn_parts = split(":", var.cluster_arn)
   partition         = local.cluster_arn_parts[1]
