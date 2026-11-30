@@ -27,7 +27,8 @@ def finish(process, timeout=15):
     return process.returncode, output
 
 
-@pytest.mark.parametrize('stop_signal', [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT, signal.SIGWINCH])
+@pytest.mark.parametrize('stop_signal', [signal.SIGTERM, signal.SIGINT, signal.SIGQUIT, signal.SIGWINCH],
+                         ids=lambda s: s.name)
 def test_forwards_the_received_signal_after_the_delay(stop_signal):
     name = stop_signal.name[3:]
     child = ['bash', '-c', f'trap "echo got {name}; exit 0" {name}; echo ready; while :; do sleep 0.1; done']
