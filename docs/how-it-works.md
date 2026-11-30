@@ -24,9 +24,9 @@ How an interruption of a single-task service behind a load balancer may look wit
 | +5 to 15 s | ECS deregisters the old task from the target group. The target group is empty |
 | about 1 to 2 s later | The handler registers the old task again. It is `healthy` a few seconds later and serves again |
 | about 10 s after ECS's deregistration | ECS creates the replacement task on regular Fargate |
-| +20 to 35 s | `STOPPING`. The container receives its stop signal, `delay-stop.sh` keeps the server running. The handler holds the old target |
+| +20 to 35 s | `STOPPING`. The container receives its stop signal and keeps serving for its stop delay. The handler holds the old target |
 | about +60 s | The replacement is registered and becomes `healthy`. The handler deregisters the old target. The load balancer sends all new requests to the replacement |
-| +80 to 95 s | `delay-stop.sh` forwards the stop signal, the server shuts down gracefully |
+| +80 to 95 s | The stop delay ends and the server shuts down gracefully |
 | below +120 s | The containers have exited. Fargate Spot takes the capacity back at +120 s |
 | scheduled | The revert switches the service back to Fargate Spot with a rolling deployment. The new Spot task is registered before the regular one stops |
 

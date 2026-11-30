@@ -14,7 +14,7 @@ variable "service_name" {
 }
 
 variable "image" {
-  description = "Container image that runs its server under delay-stop.sh with a delay of 60 s."
+  description = "Container image that keeps serving for 60 s after its stop signal."
   type        = string
 }
 

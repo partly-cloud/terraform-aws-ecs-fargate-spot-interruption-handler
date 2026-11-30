@@ -48,12 +48,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           for dir in . examples/*/; do
+            # Not every example is Terraform (examples/delay-stop)
+            compgen -G "${dir}*.tf" > /dev/null || continue
             echo "::group::${dir}"
             terraform -chdir="${dir}" init -backend=false -input=false
             terraform -chdir="${dir}" validate
             echo "::endgroup::"
           done
-      - name: Handler and delay-stop.sh tests
+      - name: Handler tests
         if: ${{ !cancelled() }}
         run: python -m pytest tests -v --ctrf ctrf/pytest.json
       - name: TFLint
@@ -61,9 +63,6 @@ jobs:
         run: |
           tflint --init
           tflint --recursive --config "$(pwd)/.tflint.hcl"
-      - name: ShellCheck
-        if: ${{ !cancelled() }}
-        run: shellcheck container/delay-stop.sh
 
       - name: Publish the test report
         if: ${{ !cancelled() && hashFiles('ctrf/*.json') != '' }}

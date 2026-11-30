@@ -1,20 +1,14 @@
 # An ECS service on Fargate Spot behind a load balancer, with the stop delay and notifications.
 #
-# The cluster, network and target group are inputs. The container image must run its server under
-# delay-stop.sh (see container/README.md in this module), for example on the nginx image, in front of its
-# own entrypoint:
-#
-#   FROM nginx:1.29
-#   COPY delay-stop.sh /usr/local/bin/delay-stop.sh
-#   ENTRYPOINT ["/usr/local/bin/delay-stop.sh", "60", "/docker-entrypoint.sh"]
-#   CMD ["nginx", "-g", "daemon off;"]
+# The cluster, network and target group are inputs. The container image must keep serving for 60 s after its
+# stop signal, see examples/delay-stop for one way to do that.
 
 provider "aws" {
   region = var.region
 }
 
 locals {
-  # Seconds the container keeps serving after its stop signal. Must match the image (delay-stop.sh argument).
+  # Seconds the container keeps serving after its stop signal. Must match what the image does.
   stop_delay_seconds = 60
 }
 

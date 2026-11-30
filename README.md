@@ -9,7 +9,7 @@ The module deploys a small Lambda function and three EventBridge rules for one E
 - **Fallback.** On a Spot interruption the service is switched to a fallback capacity provider strategy (regular Fargate by default) with a forced deployment, so its replacement does not run on Spot.
 - **Revert and rollback.** A schedule switches the service back to Fargate Spot. A deployment under the Spot strategy that does not complete, for example because Spot has no capacity, is rolled back to the fallback strategy.
 - **Keep serving.** The interrupted task is registered again in the service's target groups after ECS drains it, so it keeps serving while its replacement starts.
-- **Stop delay (optional).** A container can declare that it keeps serving for a while after its stop signal. The handler then keeps the old target registered until a replacement is healthy. The repository includes [`delay-stop.sh`](container/README.md), a small wrapper for the container side.
+- **Stop delay (optional).** When the application container keeps serving for a while after its stop signal and declares this with a Docker label, the handler keeps the old target registered until a replacement is healthy. This is what closes the remaining gap, and it depends on the application container, not on the module.
 
 See [how it works](docs/how-it-works.md) for the sequence of an interruption.
 
@@ -36,15 +36,15 @@ The service itself needs:
 
 ### Stop delay
 
-Without a stop delay the old task stops serving when ECS stops it, about 20 to 35 seconds after the notice. Its replacement typically registers about a minute after the notice, so a single-task service still has a gap of some 30 seconds. With a stop delay the old task covers it:
+Without a stop delay the old task stops serving when ECS stops it, about 20 to 35 seconds after the notice. Its replacement typically registers about a minute after the notice, so a single-task service still has a gap of some 30 seconds. To minimize the gap, the application container must be able to delay its stop:
 
-1. Run the server under [`delay-stop.sh`](container/README.md), which keeps it serving for a number of seconds after its stop signal, then forwards the signal.
-2. Declare the same number of seconds in a Docker label on the container definition, and allow for it in `stopTimeout`:
+1. **The container keeps serving after its stop signal** for a number of seconds, then shuts down. This is up to the application and is outside the module: a server's own drain or shutdown-delay setting, or a wrapper in the entrypoint. [examples/delay-stop](examples/delay-stop) shows a small wrapper script for a server that stops at once.
+2. **The container definition declares the same number of seconds** in a Docker label, and `stopTimeout` allows for it:
 
 ```hcl
 container_definitions = jsonencode([{
   name        = "app"
-  image       = "example/app:1.4.0" # runs its server under delay-stop.sh 60
+  image       = "example/app:1.4.0" # keeps serving 60 s after its stop signal
   stopTimeout = 120
   dockerLabels = {
     (module.spot_interruption_handler.stop_delay_label) = "60"
@@ -67,6 +67,7 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 
 - [minimal](examples/minimal): fallback and revert for an existing service.
 - [complete](examples/complete): a service behind a load balancer with the stop delay and notifications.
+- [delay-stop](examples/delay-stop): a wrapper script that delays a container's stop, as an example of the container side.
 
 ## Inputs
 
@@ -115,7 +116,7 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests     # handler and delay-stop.sh
+.venv/bin/python -m pytest tests
 ```
 
 ## License
