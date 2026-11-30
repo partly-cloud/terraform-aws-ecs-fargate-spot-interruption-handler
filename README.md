@@ -17,7 +17,8 @@ See [how it works](docs/how-it-works.md) for the sequence of an interruption.
 
 ```hcl
 module "spot_interruption_handler" {
-  source = "github.com/partly-cloud/terraform-aws-ecs-fargate-spot-interruption-handler?ref=<version>"
+  source  = "partly-cloud/ecs-fargate-spot-interruption-handler/aws"
+  version = "~> 0.1"
 
   name         = "web-spot-interruption"
   cluster_arn  = aws_ecs_cluster.main.arn
