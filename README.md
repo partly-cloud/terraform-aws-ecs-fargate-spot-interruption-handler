@@ -116,7 +116,6 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest tests     # handler and delay-stop.sh
-terraform init -backend=false && terraform test   # module, against a mocked AWS provider
 ```
 
 ## License

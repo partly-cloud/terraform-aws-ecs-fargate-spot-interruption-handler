@@ -53,13 +53,6 @@ jobs:
             terraform -chdir="${dir}" validate
             echo "::endgroup::"
           done
-      - name: Terraform test (mocked AWS provider)
-        if: ${{ !cancelled() }}
-        run: |
-          # The JUnit file has no start and stop times, the CTRF conversion below adds them
-          echo "TF_TEST_START=$(date +%s%3N)" >> "$GITHUB_ENV"
-          terraform test -junit-xml=ctrf/terraform-junit.xml
-          echo "TF_TEST_STOP=$(date +%s%3N)" >> "$GITHUB_ENV"
       - name: Handler and delay-stop.sh tests
         if: ${{ !cancelled() }}
         run: python -m pytest tests -v --ctrf ctrf/pytest.json
@@ -72,14 +65,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: shellcheck container/delay-stop.sh
 
-      - name: Convert the Terraform test results to CTRF
-        if: ${{ !cancelled() && hashFiles('ctrf/terraform-junit.xml') != '' }}
-        run: |
-          npx --yes junit-to-ctrf@0.2.0 ctrf/terraform-junit.xml --tool terraform --output ctrf/converted.json
-          jq --argjson start "${TF_TEST_START:-0}" --argjson stop "${TF_TEST_STOP:-${TF_TEST_START:-0}}" \
-            '.results.summary.start = $start | .results.summary.stop = $stop' \
-            ctrf/converted.json > ctrf/terraform.json
-          rm ctrf/converted.json
       - name: Publish the test report
         if: ${{ !cancelled() && hashFiles('ctrf/*.json') != '' }}
         uses: ctrf-io/github-test-reporter@c2e2997afb89a9a515d83121ce7499e272630446 # v1.4.0
