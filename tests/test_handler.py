@@ -1,7 +1,11 @@
 import pytest
 
-from conftest import (FALLBACK, LABEL, NEW_IP, NORMAL, OLD_IP, OTHER_IP, TG_A, TG_B, stuck_deployment,
-                      task_event)
+from datetime import datetime, timezone
+
+from conftest import (FALLBACK, LABEL, NEW_IP, NORMAL, OLD_IP, OTHER_IP, PLACEHOLDER, REVERT_RULE,
+                      TG_A, TG_B, placement_failure_event, task_event)
+
+REVERT_AT = 'cron(35 12 30 11 ? 2026)'  # NOW (11:34:10) + 60 minutes, rounded up to the minute
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -65,40 +69,134 @@ def test_strategy_order_does_not_matter(make):
     assert h.run(task_event('DEACTIVATING'))['action'] == 'no_change'
 
 
-def test_revert_switches_to_normal_and_notifies(make):
+# ---------------------------------------------------------------------------------------------------------
+# One-time revert schedule
+# ---------------------------------------------------------------------------------------------------------
+
+def test_interruption_schedules_a_one_time_revert(make):
+    h = make()
+    h.run(task_event('DEACTIVATING'))
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+    assert h.rule['State'] == 'ENABLED'
+    assert REVERT_AT in h.sns.publish.call_args.kwargs['Message']
+
+
+def test_put_rule_keeps_the_description_and_event_bus(make):
+    h = make()
+    h.run(task_event('DEACTIVATING'))
+    assert h.events.put_rule.call_args.kwargs == {
+        'Name': REVERT_RULE, 'ScheduleExpression': REVERT_AT, 'State': 'ENABLED',
+        'Description': 'Revert ECS service web', 'EventBusName': 'default'}
+
+
+def test_later_events_of_the_interruption_keep_the_revert_time(make):
+    h = make()
+    h.run(task_event('DEACTIVATING'))
+    h.index.utcnow = lambda: datetime(2026, 11, 30, 11, 36, 0, tzinfo=timezone.utc)
+    for status in ('STOPPING', 'DEPROVISIONING', 'STOPPED'):
+        h.run(task_event(status))
+    h.events.put_rule.assert_called_once()
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+
+
+def test_a_later_event_schedules_a_revert_that_the_first_event_failed_to_set(make):
     h = make(strategy=FALLBACK)
+    h.run(task_event('STOPPING'))
+    assert h.rule['State'] == 'ENABLED'
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+
+
+def test_a_new_interruption_during_the_fallback_restarts_the_fallback_period(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED')
+    h.run(task_event('DEACTIVATING'))
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+    h.sns.publish.assert_not_called()
+
+
+@pytest.mark.parametrize('now, expected', [
+    (datetime(2026, 11, 30, 11, 34, 0, tzinfo=timezone.utc), 'cron(34 12 30 11 ? 2026)'),
+    (datetime(2026, 12, 31, 23, 30, 5, tzinfo=timezone.utc), 'cron(31 0 1 1 ? 2027)'),
+])
+def test_revert_cron_is_rounded_up_to_a_whole_minute(make, now, expected):
+    h = make()
+    assert h.index.revert_cron(now) == expected
+
+
+def test_failing_to_schedule_the_revert_keeps_the_fallback_and_notifies(make):
+    h = make(put_rule_error=RuntimeError('AccessDenied'))
+    assert h.run(task_event('DEACTIVATING')) == {'action': 'switched_to_fallback'}
+    assert any('Spot revert not scheduled' in subject for subject in h.subjects())
+    assert any('Fargate Spot interruption' in subject for subject in h.subjects())
+
+
+def test_revert_switches_to_normal_disables_the_rule_and_notifies(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED')
     assert h.run({'action': 'revert'}) == {'action': 'switched_to_normal'}
     assert h.ecs.update_service.call_args.kwargs['capacityProviderStrategy'] == NORMAL
+    assert h.rule['State'] == 'DISABLED'
     assert 'Reverting to Fargate Spot' in h.sns.publish.call_args.kwargs['Subject']
 
 
-def test_revert_changes_nothing_on_the_normal_strategy(make):
-    h = make(strategy=NORMAL, deployments=stuck_deployment(2))
+def test_revert_on_the_normal_strategy_only_disables_the_rule(make):
+    h = make(strategy=NORMAL, rule_state='ENABLED')
     assert h.run({'action': 'revert'}) == {'action': 'no_change', 'strategy': 'normal'}
     h.ecs.update_service.assert_not_called()
+    assert h.rule['State'] == 'DISABLED'
 
 
-@pytest.mark.parametrize('action', ['revert', 'verify'])
-def test_stuck_deployment_on_the_normal_strategy_is_rolled_back(make, action):
-    h = make(strategy=NORMAL, deployments=stuck_deployment(11))
-    assert h.run({'action': action}) == {'action': 'switched_to_fallback'}
-    assert 'rolled back' in h.sns.publish.call_args.kwargs['Subject']
+def test_a_failed_revert_is_tried_again_later(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED', update_service_error=RuntimeError('throttled'))
+    assert h.run({'action': 'revert'}) == {'action': 'revert_failed'}
+    assert h.rule['State'] == 'ENABLED'
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+    assert 'Spot revert failed' in h.sns.publish.call_args.kwargs['Subject']
 
 
-def test_failed_deployment_is_rolled_back(make):
-    h = make(strategy=NORMAL, deployments=stuck_deployment(11, rollout_state='FAILED'))
-    assert h.run({'action': 'verify'}) == {'action': 'switched_to_fallback'}
+def test_the_placeholder_is_the_rule_before_the_first_fallback(make):
+    h = make()
+    assert h.rule['ScheduleExpression'] == PLACEHOLDER
+    assert h.rule['State'] == 'DISABLED'
 
 
-def test_young_deployment_is_left_alone(make):
-    h = make(strategy=NORMAL, deployments=stuck_deployment(9))
-    assert h.run({'action': 'verify'}) == {'action': 'no_change', 'run': 'verify'}
+# ---------------------------------------------------------------------------------------------------------
+# Fargate Spot placement failures
+# ---------------------------------------------------------------------------------------------------------
+
+def test_placement_failure_on_the_normal_strategy_falls_back(make):
+    h = make(strategy=NORMAL)
+    assert h.run(placement_failure_event()) == {'action': 'switched_to_fallback'}
+    assert h.ecs.update_service.call_args.kwargs['capacityProviderStrategy'] == FALLBACK
+    assert h.rule['ScheduleExpression'] == REVERT_AT and h.rule['State'] == 'ENABLED'
+    assert h.subjects() == ['web: No Fargate Spot capacity']
 
 
-def test_verify_never_reverts(make):
-    h = make(strategy=FALLBACK)
-    assert h.run({'action': 'verify'}) == {'action': 'no_change', 'run': 'verify'}
+def test_placement_failure_on_the_fallback_strategy_restarts_the_fallback_period(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED')
+    assert h.run(placement_failure_event()) == {'action': 'no_change', 'strategy': 'fallback'}
     h.ecs.update_service.assert_not_called()
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+    h.sns.publish.assert_not_called()
+
+
+@pytest.mark.parametrize('event', [
+    placement_failure_event(service_arn='arn:aws:ecs:eu-west-1:123456789012:service/example/other'),
+    placement_failure_event(providers=['arn:aws:ecs:eu-west-1:123456789012:capacity-provider/FARGATE']),
+    placement_failure_event(event_name='SERVICE_STEADY_STATE'),
+], ids=['other service', 'regular Fargate', 'other service action'])
+def test_ignores_other_service_actions(make, event):
+    h = make(strategy=NORMAL)
+    assert h.run(event) == {'action': 'ignored'}
+    h.ecs.update_service.assert_not_called()
+
+
+def test_placement_failure_with_another_strategy_is_ignored(make):
+    h = make(strategy=[{'capacityProvider': 'FARGATE', 'weight': 1, 'base': 0}])
+    assert h.run(placement_failure_event()) == {'action': 'ignored'}
+    h.ecs.update_service.assert_not_called()
+
+
+def test_the_verify_action_no_longer_exists(make):
+    assert make(strategy=NORMAL).run({'action': 'verify'}) == {'action': 'no_op'}
 
 
 def test_unknown_event(make):

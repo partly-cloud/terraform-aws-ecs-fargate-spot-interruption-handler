@@ -92,8 +92,8 @@ module "spot_interruption_handler" {
   sns_topic_arn     = aws_sns_topic.alerts.arn
   target_group_arns = [var.target_group_arn]
 
-  revert_interval_minutes = 60
-  hold_margin_seconds     = 8
+  fallback_duration_minutes = 60
+  hold_margin_seconds       = 8
 
   tags = {
     Service = var.service_name

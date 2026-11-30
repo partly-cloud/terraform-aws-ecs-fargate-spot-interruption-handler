@@ -25,7 +25,7 @@ variable "service_name" {
 }
 
 variable "normal_capacity_provider_strategy" {
-  description = "Capacity provider strategy the service runs with normally, and that the scheduled revert switches back to."
+  description = "Capacity provider strategy the service runs with normally, and that the revert switches back to."
   type = list(object({
     capacity_provider = string
     weight            = number
@@ -43,7 +43,7 @@ variable "normal_capacity_provider_strategy" {
 }
 
 variable "fallback_capacity_provider_strategy" {
-  description = "Capacity provider strategy the service is switched to after a Spot interruption."
+  description = "Capacity provider strategy the service is switched to after a Spot interruption or a Fargate Spot placement failure."
   type = list(object({
     capacity_provider = string
     weight            = number
@@ -60,36 +60,14 @@ variable "fallback_capacity_provider_strategy" {
   }
 }
 
-variable "revert_interval_minutes" {
-  description = "Interval of the scheduled revert to the normal strategy. The schedule is free-running: a fallback lasts between 0 and this many minutes."
+variable "fallback_duration_minutes" {
+  description = "Minutes the service stays on the fallback strategy after the latest Spot interruption or Fargate Spot placement failure, before the handler switches it back to the normal strategy."
   type        = number
   default     = 60
 
   validation {
-    condition     = var.revert_interval_minutes >= 1 && floor(var.revert_interval_minutes) == var.revert_interval_minutes
-    error_message = "revert_interval_minutes must be a whole number of at least 1."
-  }
-}
-
-variable "verify_interval_minutes" {
-  description = "Interval of the check that rolls a stuck deployment under the normal strategy back to the fallback strategy."
-  type        = number
-  default     = 5
-
-  validation {
-    condition     = var.verify_interval_minutes >= 1 && floor(var.verify_interval_minutes) == var.verify_interval_minutes
-    error_message = "verify_interval_minutes must be a whole number of at least 1."
-  }
-}
-
-variable "stuck_deployment_minutes" {
-  description = "Age after which a deployment under the normal strategy that is still IN_PROGRESS or FAILED counts as stuck, for example when Fargate Spot has no capacity."
-  type        = number
-  default     = 10
-
-  validation {
-    condition     = var.stuck_deployment_minutes >= 1
-    error_message = "stuck_deployment_minutes must be at least 1."
+    condition     = var.fallback_duration_minutes >= 1 && floor(var.fallback_duration_minutes) == var.fallback_duration_minutes
+    error_message = "fallback_duration_minutes must be a whole number of at least 1."
   }
 }
 

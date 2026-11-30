@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import types
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest import mock
 
 import pytest
@@ -23,6 +23,12 @@ OLD_IP = '10.0.1.10'
 NEW_IP = '10.0.1.20'
 OTHER_IP = '10.0.1.30'
 LABEL = 'spot-interruption-handler.stop-delay-seconds'
+REVERT_RULE = 'web-spot-interruption-handler-revert'
+SERVICE_ARN = 'arn:aws:ecs:eu-west-1:123456789012:service/example/web'
+SPOT_PROVIDER = 'arn:aws:ecs:eu-west-1:123456789012:capacity-provider/FARGATE_SPOT'
+# The time the handler sees. 60 minutes later, rounded up to the minute, is 12:35 on 30 Nov 2026.
+NOW = datetime(2026, 11, 30, 11, 34, 10, tzinfo=timezone.utc)
+PLACEHOLDER = 'cron(0 0 1 1 ? 2199)'
 
 NORMAL = [{'capacityProvider': 'FARGATE_SPOT', 'weight': 100, 'base': 1},
           {'capacityProvider': 'FARGATE', 'weight': 0, 'base': 0}]
@@ -55,13 +61,18 @@ class Context:
 
 
 class Harness:
-    def __init__(self, index, clock, ecs, elbv2, sns, timeout_seconds):
+    def __init__(self, index, clock, ecs, elbv2, sns, events, rule, timeout_seconds):
         self.index = index
         self.clock = clock
         self.ecs = ecs
         self.elbv2 = elbv2
         self.sns = sns
+        self.events = events
+        self.rule = rule  # the revert rule as the fake EventBridge sees it
         self.context = Context(clock, timeout_seconds)
+
+    def subjects(self):
+        return [c.kwargs['Subject'] for c in self.sns.publish.call_args_list]
 
     def run(self, event):
         return self.index.handler(event, self.context)
@@ -88,6 +99,14 @@ def task_event(status, *, group=f'service:{SERVICE}', stop_code='SpotInterruptio
     return {'source': 'aws.ecs', 'detail-type': 'ECS Task State Change', 'detail': detail}
 
 
+def placement_failure_event(*, service_arn=SERVICE_ARN, providers=(SPOT_PROVIDER,),
+                            event_name='SERVICE_TASK_PLACEMENT_FAILURE'):
+    """As documented for a FARGATE_SPOT placement failure (Amazon ECS service action events)."""
+    return {'source': 'aws.ecs', 'detail-type': 'ECS Service Action', 'resources': [service_arn],
+            'detail': {'eventType': 'ERROR', 'eventName': event_name, 'clusterArn': CLUSTER_ARN,
+                       'capacityProviderArns': list(providers), 'reason': 'RESOURCE:FARGATE'}}
+
+
 @pytest.fixture
 def make(monkeypatch):
     """Build a handler.
@@ -95,13 +114,14 @@ def make(monkeypatch):
     targets: {target group ARN: [ {ip: state}, ... ]}, one entry per describe_target_health call of that target
              group, the last entry repeats. A target group listed here is attached to the service.
     """
-    def build(*, targets=None, strategy=None, labels=None, deployments=None, env=None, timeout_seconds=90,
-              describe_task_definition_error=None, describe_tasks_stop_code=None):
+    def build(*, targets=None, strategy=None, labels=None, env=None, timeout_seconds=90,
+              describe_task_definition_error=None, describe_tasks_stop_code=None, rule_state='DISABLED',
+              put_rule_error=None, update_service_error=None):
         targets = targets or {}
         values = {
             'CLUSTER_ARN': CLUSTER_ARN, 'SERVICE_NAME': SERVICE,
             'NORMAL_STRATEGY': json.dumps(NORMAL), 'FALLBACK_STRATEGY': json.dumps(FALLBACK),
-            'REVERT_INTERVAL_MINUTES': '60', 'STUCK_DEPLOYMENT_MINUTES': '10',
+            'FALLBACK_DURATION_MINUTES': '60', 'REVERT_RULE_NAME': REVERT_RULE,
             'SNS_TOPIC_ARN': 'arn:aws:sns:eu-west-1:123456789012:alerts',
             'REREGISTER_OLD_TARGET': 'true', 'STOP_DELAY_LABEL': LABEL, 'HOLD_MARGIN_SECONDS': '8',
         }
@@ -114,12 +134,13 @@ def make(monkeypatch):
             'capacityProviderStrategy': strategy if strategy is not None else NORMAL,
             'loadBalancers': [{'targetGroupArn': arn, 'containerName': 'app', 'containerPort': 8080}
                               for arn in targets],
-            'deployments': deployments or [],
         }
-        ecs, elbv2, sns = mock.Mock(), mock.Mock(), mock.Mock()
+        ecs, elbv2, sns, events = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
         ecs.describe_services.side_effect = lambda **_: {'services': [service]}
 
         def update_service(**kwargs):
+            if update_service_error:
+                raise update_service_error
             service['capacityProviderStrategy'] = kwargs['capacityProviderStrategy']
         ecs.update_service.side_effect = update_service
         ecs.describe_tasks.return_value = {'tasks': [{'stopCode': describe_tasks_stop_code}]
@@ -140,17 +161,26 @@ def make(monkeypatch):
                 {'Target': {'Id': ip, 'Port': 8080}, 'TargetHealth': {'State': s}} for ip, s in state.items()]}
         elbv2.describe_target_health.side_effect = describe_target_health
 
-        clients = {'ecs': ecs, 'elbv2': elbv2, 'sns': sns}
+        # The revert rule as Terraform creates it. PutRule replaces it, as EventBridge does.
+        rule = {'Name': REVERT_RULE, 'Description': 'Revert ECS service web', 'EventBusName': 'default',
+                'ScheduleExpression': PLACEHOLDER, 'State': rule_state}
+        events.describe_rule.side_effect = lambda Name: dict(rule)
+
+        def put_rule(**kwargs):
+            if put_rule_error:
+                raise put_rule_error
+            rule.clear()
+            rule.update(kwargs)
+        events.put_rule.side_effect = put_rule
+        events.disable_rule.side_effect = lambda Name: rule.update(State='DISABLED')
+
+        clients = {'ecs': ecs, 'elbv2': elbv2, 'sns': sns, 'events': events}
         monkeypatch.setitem(sys.modules, 'boto3', types.SimpleNamespace(client=lambda name, **_: clients[name]))
         sys.modules.pop('index', None)
         index = importlib.import_module('index')
         clock = Clock()
         index.time = clock
-        return Harness(index, clock, ecs, elbv2, sns, timeout_seconds)
+        index.utcnow = lambda: NOW
+        return Harness(index, clock, ecs, elbv2, sns, events, rule, timeout_seconds)
 
     return build
-
-
-def stuck_deployment(minutes_old, rollout_state='IN_PROGRESS'):
-    return [{'status': 'PRIMARY', 'rolloutState': rollout_state,
-             'createdAt': datetime.now(timezone.utc) - timedelta(minutes=minutes_old)}]

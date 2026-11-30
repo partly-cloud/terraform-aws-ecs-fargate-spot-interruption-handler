@@ -1,4 +1,5 @@
-# IAM role of the Lambda function, scoped to the service, its tasks, the log group, the target groups and the SNS topic
+# IAM role of the Lambda function, scoped to the service, its tasks, the log group, the revert rule, the target
+# groups and the SNS topic
 
 resource "aws_iam_role" "handler" {
   name                 = local.name
@@ -48,6 +49,13 @@ resource "aws_iam_role_policy" "handler" {
           Effect   = "Allow"
           Action   = ["ecs:DescribeTasks"]
           Resource = local.task_arns
+        },
+        {
+          # Sets the one-time schedule of the revert rule, and disables it after the revert
+          Sid      = "RevertSchedule"
+          Effect   = "Allow"
+          Action   = ["events:DescribeRule", "events:PutRule", "events:DisableRule"]
+          Resource = aws_cloudwatch_event_rule.revert.arn
         },
         {
           # Reads the stop delay label. The action does not support resource-level permissions.
