@@ -1,0 +1,119 @@
+name: Test and create prerelease on PR
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+    branches:
+      - main
+permissions: {}
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # The Lambda runtime
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          pip install -r requirements-dev.txt
+          mkdir -p ctrf
+
+      # Every check runs, also after an earlier one failed, so the report covers all of them.
+      # A failed step still fails the job.
+      - name: Terraform format
+        if: ${{ !cancelled() }}
+        run: terraform fmt -check -recursive -diff
+      - name: Terraform validate (module and examples)
+        if: ${{ !cancelled() }}
+        run: |
+          for dir in . examples/*/; do
+            # Not every example is Terraform (examples/delay-stop)
+            compgen -G "${dir}*.tf" > /dev/null || continue
+            echo "::group::${dir}"
+            terraform -chdir="${dir}" init -backend=false -input=false
+            terraform -chdir="${dir}" validate
+            echo "::endgroup::"
+          done
+      - name: Handler tests
+        if: ${{ !cancelled() }}
+        run: python -m pytest tests -v --ctrf ctrf/pytest.json
+      - name: TFLint
+        if: ${{ !cancelled() }}
+        run: |
+          tflint --init
+          tflint --recursive --config "$(pwd)/.tflint.hcl"
+
+      - name: Publish the test report
+        if: ${{ !cancelled() && hashFiles('ctrf/*.json') != '' }}
+        uses: ctrf-io/github-test-reporter@c2e2997afb89a9a515d83121ce7499e272630446 # v1.4.0
+        with:
+          report-path: ctrf/*.json
+          title: Test results
+          # Totals, every test with its status and duration, and the failures
+          summary-report: true
+          test-report: true
+          failed-report: true
+          summary: true
+          pull-request: true
+          overwrite-comment: true
+          comment-tag: test-results
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  zizmor:
+    name: Workflow analysis
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run zizmor
+        uses: zizmorcore/zizmor-action@3dc1ecc9bcb9e94e9b2c709687979e1298497054 # v0.6.2
+        with:
+          config: .github/zizmor.yaml
+
+  prerelease:
+    name: Create prerelease
+    needs: [test, zizmor]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: true # zizmor: ignore[artipacked]
+      - name: Create prerelease
+        uses: partly-cloud/create-release-action@4f7648584e83f014059cd9fc200cff560628de3f # 0.1.0
+        with:
+          branch: ${{ github.event.pull_request.head.ref }}
+          pr_number: ${{ github.event.pull_request.number }}
+          prerelease: "true"

@@ -1,0 +1,10 @@
+rules: {}
+# To exempt a specific finding, use:
+#
+#   rules:
+#     <rule-id>:
+#       ignore:
+#         - path/to/workflow.yml:line   # ignore one line
+#         - path/to/workflow.yml        # ignore entire file
+#
+# Rule IDs: https://docs.zizmor.sh/audits/

@@ -42,3 +42,17 @@ terraform.rc
 # Optional: ignore plan files saved before destroying Terraform configuration
 # Uncomment the line below if you want to ignore planout files.
 # planout
+
+# Lambda package built by archive_file at plan time
+.build/
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+
+# Lock files of the module and examples: a module does not pin provider versions for its callers
+.terraform.lock.hcl
+
+# Test reports (CTRF) written by the PR workflow and local runs
+ctrf/
