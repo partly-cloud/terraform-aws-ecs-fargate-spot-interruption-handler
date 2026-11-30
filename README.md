@@ -118,7 +118,10 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest tests
+python3 scripts/build-handler-zip.py   # after every change to src/index.py, commit dist/handler.zip with it
 ```
+
+The Lambda package `dist/handler.zip` is committed, so the module works when a saved plan is applied in another job. CI rebuilds it and fails when it does not match `src/index.py`.
 
 ## License
 

@@ -58,6 +58,14 @@ jobs:
       - name: Handler tests
         if: ${{ !cancelled() }}
         run: python -m pytest tests -v --ctrf ctrf/pytest.json
+      - name: Lambda package matches the source
+        if: ${{ !cancelled() }}
+        run: |
+          python scripts/build-handler-zip.py
+          git diff --exit-code --stat -- dist/handler.zip || {
+            echo "::error file=dist/handler.zip::dist/handler.zip does not match src/index.py. Run scripts/build-handler-zip.py and commit the result."
+            exit 1
+          }
       - name: TFLint
         if: ${{ !cancelled() }}
         run: |
