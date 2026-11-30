@@ -1,12 +1,5 @@
 # Lambda function that handles the task stop events and the scheduled revert and verify runs
 
-data "archive_file" "handler" {
-  type             = "zip"
-  source_file      = "${path.module}/src/index.py"
-  output_path      = "${path.module}/.build/${var.name}.zip"
-  output_file_mode = "0644"
-}
-
 resource "aws_cloudwatch_log_group" "handler" {
   name              = "/aws/lambda/${var.name}"
   retention_in_days = var.log_retention_in_days
@@ -14,6 +7,8 @@ resource "aws_cloudwatch_log_group" "handler" {
   tags              = var.tags
 }
 
+# The package is prebuilt and committed (scripts/build-handler-zip.py), so a saved plan can be applied in
+# another job or on another machine, where a zip built at plan time would be missing
 resource "aws_lambda_function" "handler" {
   function_name    = var.name
   description      = "Fargate Spot interruption handler for ECS service ${var.service_name}"
@@ -23,8 +18,8 @@ resource "aws_lambda_function" "handler" {
   architectures    = ["arm64"]
   memory_size      = 128
   timeout          = var.lambda_timeout
-  filename         = data.archive_file.handler.output_path
-  source_code_hash = data.archive_file.handler.output_base64sha256
+  filename         = "${path.module}/dist/handler.zip"
+  source_code_hash = filebase64sha256("${path.module}/dist/handler.zip")
 
   environment {
     variables = {
