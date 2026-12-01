@@ -12,6 +12,10 @@ The module deploys a small Lambda function and three EventBridge rules for one E
 - **Keep serving.** The interrupted task is registered again in the service's target groups after ECS drains it, so it keeps serving while its replacement starts.
 - **Stop delay (optional).** When the application container keeps serving for a while after its stop signal and declares this with a Docker label, the handler keeps the old target registered until a replacement is healthy. This is what closes the remaining gap, and it depends on the application container, not on the module.
 
+![High-level architecture: Fargate Spot tasks send events to EventBridge, which invokes the Lambda handler. The handler switches the ECS service strategy, registers and deregisters targets, notifies through SNS and sets the one-time revert rule.](docs/architecture.svg)
+
+The diagram source is [docs/architecture.drawio](docs/architecture.drawio).
+
 See [how it works](docs/how-it-works.md) for the sequence of an interruption.
 
 ## Usage
