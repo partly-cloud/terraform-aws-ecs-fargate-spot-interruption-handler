@@ -5,30 +5,36 @@ Invoked by three EventBridge rules:
 * ECS Task State Change events of the service's tasks with desiredStatus STOPPED. A Spot interruption
   switches the service to the fallback capacity provider strategy (regular Fargate) and, when the service is
   behind a load balancer, keeps the interrupted task serving until a replacement is healthy.
-* {"action": "revert"} on a fixed schedule: switch back to the normal strategy (Fargate Spot).
-* {"action": "verify"} on a short schedule: roll a stuck deployment under the normal strategy back to the
-  fallback strategy, for example when Fargate Spot has no capacity.
+* ECS Service Action events SERVICE_TASK_PLACEMENT_FAILURE of the service on FARGATE_SPOT: Fargate Spot has no
+  capacity, so the service is switched to the fallback strategy as well.
+* {"action": "revert"} from the revert rule: switch back to the normal strategy (Fargate Spot). The rule is a
+  one-time schedule that the handler sets each time it falls back, FALLBACK_DURATION_MINUTES later, and
+  disables after the revert. Terraform owns the rule and ignores its schedule and state.
 
 Every load balancer step is best effort: a failure is logged and never blocks the strategy switch.
 """
 import json
 import os
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import boto3
 
 ecs = boto3.client('ecs')
 sns = boto3.client('sns')
 elbv2 = boto3.client('elbv2')
+events = boto3.client('events')
 
 CLUSTER = os.environ['CLUSTER_ARN']
 SERVICE = os.environ['SERVICE_NAME']
 NORMAL = json.loads(os.environ['NORMAL_STRATEGY'])
 FALLBACK = json.loads(os.environ['FALLBACK_STRATEGY'])
-REVERT_INTERVAL_MINUTES = int(os.environ.get('REVERT_INTERVAL_MINUTES', '60'))
-# Minimum age of an unfinished deployment under the normal strategy before it is rolled back
-STUCK_DEPLOYMENT_MINUTES = int(os.environ.get('STUCK_DEPLOYMENT_MINUTES', '10'))
+CLUSTER_NAME = CLUSTER.split('/')[-1]
+# How long the service stays on the fallback strategy after the last Spot interruption or placement failure
+FALLBACK_DURATION_MINUTES = int(os.environ.get('FALLBACK_DURATION_MINUTES', '60'))
+# EventBridge rule (default event bus) that invokes the handler with {"action": "revert"}
+REVERT_RULE_NAME = os.environ['REVERT_RULE_NAME']
 SNS_TOPIC_ARN = os.environ.get('SNS_TOPIC_ARN', '')
 
 # Keep the interrupted task in the service's target groups while it still serves. ECS deregisters an
@@ -53,6 +59,8 @@ TIMEOUT_MARGIN_MS = 4000
 
 # The only stop code treated as a Spot interruption, as documented by AWS for Fargate Spot
 SPOT_STOP_CODE = 'SpotInterruption'
+# Service action event when ECS cannot place a task, for Fargate Spot with the reason RESOURCE:FARGATE
+PLACEMENT_FAILURE = 'SERVICE_TASK_PLACEMENT_FAILURE'
 
 # Task definition ARN -> declared stop delay. A task definition revision never changes, and the value is read
 # at the first event of an interruption, so the STOPPING event finds it without an API call.
@@ -88,15 +96,6 @@ def apply_strategy(target, label, service):
     return {'action': f'switched_to_{label}'}
 
 
-def deployment_is_stuck(service):
-    """True when the PRIMARY deployment is IN_PROGRESS or FAILED and at least STUCK_DEPLOYMENT_MINUTES old."""
-    primary = next((d for d in service.get('deployments', []) if d.get('status') == 'PRIMARY'), None)
-    if primary is None or primary.get('rolloutState') not in ('IN_PROGRESS', 'FAILED'):
-        return False
-    age_minutes = (datetime.now(timezone.utc) - primary['createdAt']).total_seconds() / 60
-    return age_minutes >= STUCK_DEPLOYMENT_MINUTES
-
-
 def notify(subject, message):
     """Publish to the SNS topic when one is configured. Failures are logged only."""
     if not SNS_TOPIC_ARN:
@@ -107,20 +106,86 @@ def notify(subject, message):
         print(f"SNS publish failed: {error}")
 
 
-def rollback_if_stuck(service):
-    """Switch back to the fallback strategy when the deployment under the normal strategy is stuck."""
-    if not deployment_is_stuck(service):
+# ---------------------------------------------------------------------------------------------------------
+# Revert schedule
+# ---------------------------------------------------------------------------------------------------------
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def revert_cron(now):
+    """One-time EventBridge cron expression FALLBACK_DURATION_MINUTES after now, rounded up to a whole minute (UTC)."""
+    at = now + timedelta(minutes=FALLBACK_DURATION_MINUTES)
+    if at.second or at.microsecond:
+        at = at.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    return f"cron({at.minute} {at.hour} {at.day} {at.month} ? {at.year})"
+
+
+def schedule_revert(restart):
+    """Enable the revert rule with a one-time schedule FALLBACK_DURATION_MINUTES from now.
+
+    restart=True sets a new time even when a revert is already scheduled, so the fallback lasts
+    FALLBACK_DURATION_MINUTES after the latest interruption. restart=False only schedules a revert when none is
+    scheduled, which repairs a schedule that an earlier event failed to set. Returns the expression that was
+    set, or None.
+
+    PutRule replaces the whole rule, so the description and event bus are read first and written back unchanged.
+    Without a revert the service stays on the fallback strategy, so a failure is reported.
+    """
+    try:
+        rule = events.describe_rule(Name=REVERT_RULE_NAME)
+        if not restart and rule.get('State') == 'ENABLED':
+            return None
+        expression = revert_cron(utcnow())
+        arguments = {'Name': REVERT_RULE_NAME, 'ScheduleExpression': expression, 'State': 'ENABLED'}
+        for key in ('Description', 'EventBusName'):
+            if rule.get(key):
+                arguments[key] = rule[key]
+        events.put_rule(**arguments)
+        print(f"Revert to the normal strategy scheduled: {expression} (UTC)")
+        return expression
+    except Exception as error:
+        print(f"ERROR: Scheduling the revert failed: {error}")
+        if restart:
+            notify(
+                f"{SERVICE}: Spot revert not scheduled",
+                f"The handler could not schedule the revert of {SERVICE} to the normal (Fargate Spot) capacity "
+                f"provider strategy: {error}. The service stays on the fallback strategy until the next Spot "
+                f"interruption or placement failure schedules a revert, or until the strategy is changed by hand.")
         return None
-    print(f"Deployment under the normal strategy has not completed after {STUCK_DEPLOYMENT_MINUTES} minutes. "
-          f"Switching back to fallback.")
-    result = apply_strategy(FALLBACK, 'fallback', service)
-    notify(
-        f"{SERVICE}: Spot revert rolled back",
-        f"A deployment of {SERVICE} under the normal (Fargate Spot) strategy had not completed after at least "
-        f"{STUCK_DEPLOYMENT_MINUTES} minutes, so the service was switched back to the fallback strategy. The "
-        f"handler does not determine the cause; check the ECS service events. The next scheduled revert run "
-        f"tries again.")
-    return result
+
+
+def cron_time(expression):
+    """The UTC time of a one-time expression like cron(35 12 30 11 ? 2026), or None for anything else."""
+    match = re.fullmatch(r'cron\((\d+) (\d+) (\d+) (\d+) \? (\d+)\)', expression or '')
+    if not match:
+        return None
+    minute, hour, day, month, year = map(int, match.groups())
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def disable_revert():
+    """Disable the revert rule after the revert. Its one-time schedule would not fire again anyway.
+
+    A newer schedule may have replaced the one that fired, so the rule is left alone unless its time has passed.
+    shortcut: describe and disable are two calls, so a reschedule in between can still be disabled. The window is
+    milliseconds, and the placement failure rule schedules again.
+    """
+    try:
+        at = cron_time(events.describe_rule(Name=REVERT_RULE_NAME).get('ScheduleExpression'))
+        if at is None or at > utcnow():
+            return
+        events.disable_rule(Name=REVERT_RULE_NAME)
+    except Exception as error:
+        print(f"Disabling the revert rule failed: {error}")
+
+
+def revert_time(expression):
+    return f"at the time of {expression} (UTC)" if expression else "when a revert is scheduled"
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -318,13 +383,16 @@ def handle_task_stop(detail, context):
                 release_old_target(target_group_arn, container_port, ip)
 
     result = apply_strategy(FALLBACK, 'fallback', service)
+    switched = result['action'] == 'switched_to_fallback'
+    # Every Spot notice (DEACTIVATING) restarts the fallback period. The later events of the same interruption only
+    # schedule a revert when none is scheduled.
+    expression = schedule_revert(restart=switched or status == 'DEACTIVATING')
     # One interruption produces several stop events. Only the one that switches the strategy notifies.
-    if result['action'] == 'switched_to_fallback':
+    if switched:
         notify(
             f"{SERVICE}: Fargate Spot interruption",
             f"Fargate Spot interrupted task {task_arn} of {SERVICE}. The service was switched to the fallback "
-            f"capacity provider strategy. The next scheduled revert run (every {REVERT_INTERVAL_MINUTES} "
-            f"minutes) switches it back to Fargate Spot.")
+            f"capacity provider strategy, and switches back to Fargate Spot {revert_time(expression)}.")
 
     # Last, because these wait
     if target_groups and status == 'DEACTIVATING':
@@ -339,36 +407,69 @@ def handle_task_stop(detail, context):
     return result
 
 
-def handle_revert():
+def is_spot_placement_failure(event):
+    """True for a placement failure of this service on the FARGATE_SPOT capacity provider."""
+    detail = event.get('detail', {})
+    return (detail.get('eventName') == PLACEMENT_FAILURE
+            and any(arn.endswith(f':service/{CLUSTER_NAME}/{SERVICE}') for arn in event.get('resources', []))
+            and any(arn.endswith('/FARGATE_SPOT') for arn in detail.get('capacityProviderArns', [])))
+
+
+def handle_placement_failure(event):
+    if not is_spot_placement_failure(event):
+        print(f"Service action event is not a Fargate Spot placement failure of {SERVICE}. Ignoring.")
+        return {'action': 'ignored'}
+    reason = event.get('detail', {}).get('reason')
+    print(f"Fargate Spot placement failure of {SERVICE} (reason {reason})")
     service = get_service()
-    if strategies_match(service.get('capacityProviderStrategy', []), NORMAL):
-        return rollback_if_stuck(service) or {'action': 'no_change', 'strategy': 'normal'}
-    result = apply_strategy(NORMAL, 'normal', service)
-    if result['action'] == 'switched_to_normal':
+    strategy = service.get('capacityProviderStrategy', [])
+    if strategies_match(strategy, NORMAL):
+        result = apply_strategy(FALLBACK, 'fallback', service)
+        expression = schedule_revert(restart=True)
         notify(
-            f"{SERVICE}: Reverting to Fargate Spot",
-            f"{SERVICE} was switched back from the fallback to the normal (Fargate Spot) capacity provider "
-            f"strategy, and a new deployment replaces its tasks. If the deployment has not completed after "
-            f"{STUCK_DEPLOYMENT_MINUTES} minutes, the handler switches back to the fallback strategy and sends "
-            f"another message.")
+            f"{SERVICE}: No Fargate Spot capacity",
+            f"ECS could not place a task of {SERVICE} on Fargate Spot (reason {reason}). The service was switched "
+            f"to the fallback capacity provider strategy, and switches back to Fargate Spot {revert_time(expression)}.")
+        return result
+    if strategies_match(strategy, FALLBACK):
+        # A fallback strategy that still uses Fargate Spot: Spot is still short, so the fallback lasts longer
+        schedule_revert(restart=True)
+        return {'action': 'no_change', 'strategy': 'fallback'}
+    print("The service uses neither the normal nor the fallback strategy. Ignoring.")
+    return {'action': 'ignored'}
+
+
+def handle_revert():
+    try:
+        service = get_service()
+        if strategies_match(service.get('capacityProviderStrategy', []), NORMAL):
+            disable_revert()
+            return {'action': 'no_change', 'strategy': 'normal'}
+        result = apply_strategy(NORMAL, 'normal', service)
+    except Exception as error:
+        # Retry after another fallback period, instead of staying on the fallback strategy
+        print(f"ERROR: Switching to the normal strategy failed: {error}")
+        expression = schedule_revert(restart=True)
+        notify(
+            f"{SERVICE}: Spot revert failed",
+            f"The handler could not switch {SERVICE} back to the normal (Fargate Spot) capacity provider "
+            f"strategy: {error}. It tries again {revert_time(expression)}.")
+        return {'action': 'revert_failed'}
+    disable_revert()
+    notify(
+        f"{SERVICE}: Reverting to Fargate Spot",
+        f"{SERVICE} was switched back from the fallback to the normal (Fargate Spot) capacity provider strategy, and "
+        f"a new deployment replaces its tasks. If Fargate Spot has no capacity, ECS reports a placement failure and "
+        f"the handler switches back to the fallback strategy.")
     return result
-
-
-def handle_verify():
-    service = get_service()
-    if strategies_match(service.get('capacityProviderStrategy', []), NORMAL):
-        result = rollback_if_stuck(service)
-        if result:
-            return result
-    return {'action': 'no_change', 'run': 'verify'}
 
 
 def handler(event, context):
     if event.get('detail-type') == 'ECS Task State Change':
         return handle_task_stop(event.get('detail', {}), context)
+    if event.get('detail-type') == 'ECS Service Action':
+        return handle_placement_failure(event)
     if event.get('action') == 'revert':
         return handle_revert()
-    if event.get('action') == 'verify':
-        return handle_verify()
     print(f"Unknown event: {json.dumps(event, default=str)}")
     return {'action': 'no_op'}

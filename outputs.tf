@@ -24,11 +24,11 @@ output "log_group_name" {
 }
 
 output "event_rule_arns" {
-  description = "ARNs of the EventBridge rules: task_stop, revert and verify."
+  description = "ARNs of the EventBridge rules: task_stop, placement and revert."
   value = {
     task_stop = aws_cloudwatch_event_rule.task_stop.arn
+    placement = aws_cloudwatch_event_rule.placement.arn
     revert    = aws_cloudwatch_event_rule.revert.arn
-    verify    = aws_cloudwatch_event_rule.verify.arn
   }
 }
 

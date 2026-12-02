@@ -7,9 +7,14 @@ Fargate Spot takes a task back with a two-minute notice. ECS then takes the task
 The module deploys a small Lambda function and three EventBridge rules for one ECS service:
 
 - **Fallback.** On a Spot interruption the service is switched to a fallback capacity provider strategy (regular Fargate by default) with a forced deployment, so its replacement does not run on Spot.
-- **Revert and rollback.** A schedule switches the service back to Fargate Spot. A deployment under the Spot strategy that does not complete, for example because Spot has no capacity, is rolled back to the fallback strategy.
+- **No Spot capacity.** When ECS reports that it cannot place a task of the service on Fargate Spot (`SERVICE_TASK_PLACEMENT_FAILURE`), the service is switched to the fallback strategy too, for example after a revert or for a scale-out.
+- **Revert.** `fallback_duration_minutes` after the latest interruption or placement failure, the service is switched back to Fargate Spot. The handler sets a one-time schedule on the module's revert rule for this, and disables the rule after the revert. There is no recurring schedule.
 - **Keep serving.** The interrupted task is registered again in the service's target groups after ECS drains it, so it keeps serving while its replacement starts.
 - **Stop delay (optional).** When the application container keeps serving for a while after its stop signal and declares this with a Docker label, the handler keeps the old target registered until a replacement is healthy. This is what closes the remaining gap, and it depends on the application container, not on the module.
+
+![High-level architecture: Fargate Spot tasks send events to EventBridge, which invokes the Lambda handler. The handler switches the ECS service strategy, registers and deregisters targets, notifies through SNS and sets the one-time revert rule.](docs/architecture.svg)
+
+The diagram source is [docs/architecture.drawio](docs/architecture.drawio).
 
 See [how it works](docs/how-it-works.md) for the sequence of an interruption.
 
@@ -32,7 +37,7 @@ The service itself needs:
 - A **capacity provider strategy** with `FARGATE_SPOT` and `FARGATE` (not a launch type), equal to the module's `normal_capacity_provider_strategy`.
 - For the load balancer steps, **IP target groups** in the service's `load_balancer` blocks. The handler reads them from the service.
 - **`lifecycle { ignore_changes = [capacity_provider_strategy] }`** on the `aws_ecs_service`. The handler changes the strategy outside Terraform. Without this, an apply during a fallback switches the service back to Fargate Spot at an arbitrary moment.
-- Ideally `deployment_minimum_healthy_percent = 100` and `deployment_maximum_percent = 200`, so the scheduled revert starts each Spot task before it stops the regular one.
+- Ideally `deployment_minimum_healthy_percent = 100` and `deployment_maximum_percent = 200`, so the revert starts each Spot task before it stops the regular one.
 
 ### Stop delay
 
@@ -61,7 +66,7 @@ Fargate Spot ends the task 120 seconds after the notice, whatever the `stopTimeo
 
 ### Notifications
 
-With `sns_topic_arn` set, the handler publishes one message when it switches to the fallback strategy, one when the schedule switches back to Spot, and one when it rolls a stuck deployment back. A topic encrypted with a customer managed KMS key also needs `kms:GenerateDataKey` and `kms:Decrypt` for the Lambda role (output `lambda_role_arn`).
+With `sns_topic_arn` set, the handler publishes one message when it switches to the fallback strategy, one when it switches back to Spot, and one when it cannot schedule or carry out a revert, because the service then stays on the fallback strategy. A topic encrypted with a customer managed KMS key also needs `kms:GenerateDataKey` and `kms:Decrypt` for the Lambda role (output `lambda_role_arn`).
 
 ## Examples
 
@@ -76,11 +81,9 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 | `name` | Name of the Lambda function, its IAM role and log group, and prefix of the EventBridge rules. Set it when the default is longer than 54 characters (service names over 28 characters) | `string` | `"<service_name>-spot-interruption-handler"` |
 | `cluster_arn` | ARN of the ECS cluster | `string` | required |
 | `service_name` | Name of the ECS service | `string` | required |
-| `normal_capacity_provider_strategy` | Strategy the service normally runs with, restored by the scheduled revert | `list(object({ capacity_provider = string, weight = number, base = optional(number, 0) }))` | `FARGATE_SPOT` weight 100 base 1, `FARGATE` weight 0 |
+| `normal_capacity_provider_strategy` | Strategy the service normally runs with, restored by the revert | `list(object({ capacity_provider = string, weight = number, base = optional(number, 0) }))` | `FARGATE_SPOT` weight 100 base 1, `FARGATE` weight 0 |
 | `fallback_capacity_provider_strategy` | Strategy after a Spot interruption | same as above | `FARGATE` weight 100 base 1, `FARGATE_SPOT` weight 0 |
-| `revert_interval_minutes` | Interval of the scheduled revert. The schedule is free-running, so a fallback lasts between 0 and this many minutes | `number` | `60` |
-| `verify_interval_minutes` | Interval of the stuck deployment check | `number` | `5` |
-| `stuck_deployment_minutes` | Age after which an unfinished deployment under the normal strategy is rolled back | `number` | `10` |
+| `fallback_duration_minutes` | Minutes on the fallback strategy after the latest interruption or placement failure, before the revert | `number` | `60` |
 | `sns_topic_arn` | SNS topic for notifications | `string` | `null` |
 | `reregister_old_target` | Keep the interrupted task in the service's target groups while it serves | `bool` | `true` |
 | `target_group_arns` | Scopes the IAM permissions to register and deregister targets. Empty allows all target groups in the account and region | `list(string)` | `[]` |
@@ -101,7 +104,7 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 | `lambda_role_arn` | ARN of the Lambda role |
 | `lambda_role_name` | Name of the Lambda role |
 | `log_group_name` | Name of the Lambda log group |
-| `event_rule_arns` | ARNs of the `task_stop`, `revert` and `verify` rules |
+| `event_rule_arns` | ARNs of the `task_stop`, `placement` and `revert` rules |
 | `stop_delay_label` | The Docker label to declare a stop delay |
 
 ## Limitations
@@ -109,7 +112,9 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 - One service per module instance. Use the module once per service.
 - Fargate only. The capacity providers must be `FARGATE` and `FARGATE_SPOT`. EC2 Spot instances and EC2 capacity providers are not handled.
 - Only target groups of the service's `load_balancer` blocks are handled. Classic Load Balancers are not.
-- The revert schedule is free-running and does not back off after repeated interruptions.
+- Nothing checks a revert after the fact. If Fargate Spot has no capacity, only the placement failure event (best effort, delivered by EventBridge) switches the service back to the fallback strategy. If that event is missed, a deployment can stay in progress on the old tasks, and the module does not notice. Enable the ECS deployment circuit breaker on the service to catch this.
+- The fallback lasts `fallback_duration_minutes` after the latest interruption or placement failure. It does not grow with repeated interruptions.
+- The revert rule is an EventBridge scheduled rule, which AWS calls a legacy feature in favour of EventBridge Scheduler. Scheduler would need `iam:PassRole` for a scheduler role, which the module avoids.
 - The handler cannot verify that an image really delays its stop (see [Stop delay](#stop-delay)).
 
 ## Development

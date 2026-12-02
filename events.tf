@@ -19,18 +19,37 @@ resource "aws_cloudwatch_event_rule" "task_stop" {
   tags = var.tags
 }
 
+# Fargate Spot has no capacity for a task of the service, for example after the revert or for a scale-out
+resource "aws_cloudwatch_event_rule" "placement" {
+  name        = "${local.name}-placement"
+  description = "Fargate Spot placement failures of ECS service ${var.service_name}, for the Spot interruption handler"
+
+  event_pattern = jsonencode({
+    source      = ["aws.ecs"]
+    detail-type = ["ECS Service Action"]
+    resources   = [local.service_arn]
+    detail = {
+      eventName            = ["SERVICE_TASK_PLACEMENT_FAILURE"]
+      capacityProviderArns = [local.fargate_spot_capacity_provider_arn]
+    }
+  })
+
+  tags = var.tags
+}
+
+# One-time revert to the normal strategy. Each fallback sets a one-time cron fallback_duration_minutes later and
+# enables the rule, and the revert disables it again. Terraform creates the rule disabled with a placeholder
+# schedule and ignores the handler's changes to the schedule and state.
 resource "aws_cloudwatch_event_rule" "revert" {
   name                = "${local.name}-revert"
   description         = "Revert ECS service ${var.service_name} to its normal capacity provider strategy"
-  schedule_expression = local.revert_schedule
+  schedule_expression = "cron(0 0 1 1 ? 2199)"
+  state               = "DISABLED"
   tags                = var.tags
-}
 
-resource "aws_cloudwatch_event_rule" "verify" {
-  name                = "${local.name}-verify"
-  description         = "Roll a stuck deployment of ECS service ${var.service_name} back to the fallback strategy"
-  schedule_expression = local.verify_schedule
-  tags                = var.tags
+  lifecycle {
+    ignore_changes = [schedule_expression, state]
+  }
 }
 
 resource "aws_cloudwatch_event_target" "task_stop" {
@@ -44,10 +63,9 @@ resource "aws_cloudwatch_event_target" "revert" {
   input = jsonencode({ action = "revert" })
 }
 
-resource "aws_cloudwatch_event_target" "verify" {
-  rule  = aws_cloudwatch_event_rule.verify.name
-  arn   = aws_lambda_function.handler.arn
-  input = jsonencode({ action = "verify" })
+resource "aws_cloudwatch_event_target" "placement" {
+  rule = aws_cloudwatch_event_rule.placement.name
+  arn  = aws_lambda_function.handler.arn
 }
 
 resource "aws_lambda_permission" "task_stop" {
@@ -66,10 +84,10 @@ resource "aws_lambda_permission" "revert" {
   source_arn    = aws_cloudwatch_event_rule.revert.arn
 }
 
-resource "aws_lambda_permission" "verify" {
-  statement_id  = "AllowVerifyRule"
+resource "aws_lambda_permission" "placement" {
+  statement_id  = "AllowPlacementRule"
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.handler.function_name
   principal     = "events.amazonaws.com"
-  source_arn    = aws_cloudwatch_event_rule.verify.arn
+  source_arn    = aws_cloudwatch_event_rule.placement.arn
 }
