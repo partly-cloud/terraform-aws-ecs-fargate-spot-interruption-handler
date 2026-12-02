@@ -112,6 +112,7 @@ With `sns_topic_arn` set, the handler publishes one message when it switches to 
 - One service per module instance. Use the module once per service.
 - Fargate only. The capacity providers must be `FARGATE` and `FARGATE_SPOT`. EC2 Spot instances and EC2 capacity providers are not handled.
 - Only target groups of the service's `load_balancer` blocks are handled. Classic Load Balancers are not.
+- Nothing checks a revert after the fact. If Fargate Spot has no capacity, only the placement failure event (best effort, delivered by EventBridge) switches the service back to the fallback strategy. If that event is missed, a deployment can stay in progress on the old tasks, and the module does not notice. Enable the ECS deployment circuit breaker on the service to catch this.
 - The fallback lasts `fallback_duration_minutes` after the latest interruption or placement failure. It does not grow with repeated interruptions.
 - The revert rule is an EventBridge scheduled rule, which AWS calls a legacy feature in favour of EventBridge Scheduler. Scheduler would need `iam:PassRole` for a scheduler role, which the module avoids.
 - The handler cannot verify that an image really delays its stop (see [Stop delay](#stop-delay)).
