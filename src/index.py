@@ -15,6 +15,7 @@ Every load balancer step is best effort: a failure is logged and never blocks th
 """
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -155,9 +156,29 @@ def schedule_revert(restart):
         return None
 
 
-def disable_revert():
-    """Disable the revert rule after the revert. Its one-time schedule would not fire again anyway."""
+def cron_time(expression):
+    """The UTC time of a one-time expression like cron(35 12 30 11 ? 2026), or None for anything else."""
+    match = re.fullmatch(r'cron\((\d+) (\d+) (\d+) (\d+) \? (\d+)\)', expression or '')
+    if not match:
+        return None
+    minute, hour, day, month, year = map(int, match.groups())
     try:
+        return datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def disable_revert():
+    """Disable the revert rule after the revert. Its one-time schedule would not fire again anyway.
+
+    A newer schedule may have replaced the one that fired, so the rule is left alone unless its time has passed.
+    shortcut: describe and disable are two calls, so a reschedule in between can still be disabled. The window is
+    milliseconds, and the placement failure rule schedules again.
+    """
+    try:
+        at = cron_time(events.describe_rule(Name=REVERT_RULE_NAME).get('ScheduleExpression'))
+        if at is None or at > utcnow():
+            return
         events.disable_rule(Name=REVERT_RULE_NAME)
     except Exception as error:
         print(f"Disabling the revert rule failed: {error}")
@@ -419,11 +440,11 @@ def handle_placement_failure(event):
 
 
 def handle_revert():
-    service = get_service()
-    if strategies_match(service.get('capacityProviderStrategy', []), NORMAL):
-        disable_revert()
-        return {'action': 'no_change', 'strategy': 'normal'}
     try:
+        service = get_service()
+        if strategies_match(service.get('capacityProviderStrategy', []), NORMAL):
+            disable_revert()
+            return {'action': 'no_change', 'strategy': 'normal'}
         result = apply_strategy(NORMAL, 'normal', service)
     except Exception as error:
         # Retry after another fallback period, instead of staying on the fallback strategy

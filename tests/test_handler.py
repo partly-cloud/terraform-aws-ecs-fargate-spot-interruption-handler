@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from conftest import (FALLBACK, LABEL, NEW_IP, NORMAL, OLD_IP, OTHER_IP, PLACEHOLDER, REVERT_RULE,
                       TG_A, TG_B, placement_failure_event, task_event)
 
+FIRED_AT = 'cron(30 11 30 11 ? 2026)'  # before NOW
 REVERT_AT = 'cron(35 12 30 11 ? 2026)'  # NOW (11:34:10) + 60 minutes, rounded up to the minute
 
 
@@ -131,6 +132,7 @@ def test_failing_to_schedule_the_revert_keeps_the_fallback_and_notifies(make):
 
 def test_revert_switches_to_normal_disables_the_rule_and_notifies(make):
     h = make(strategy=FALLBACK, rule_state='ENABLED')
+    h.rule['ScheduleExpression'] = FIRED_AT
     assert h.run({'action': 'revert'}) == {'action': 'switched_to_normal'}
     assert h.ecs.update_service.call_args.kwargs['capacityProviderStrategy'] == NORMAL
     assert h.rule['State'] == 'DISABLED'
@@ -139,9 +141,28 @@ def test_revert_switches_to_normal_disables_the_rule_and_notifies(make):
 
 def test_revert_on_the_normal_strategy_only_disables_the_rule(make):
     h = make(strategy=NORMAL, rule_state='ENABLED')
+    h.rule['ScheduleExpression'] = FIRED_AT
     assert h.run({'action': 'revert'}) == {'action': 'no_change', 'strategy': 'normal'}
     h.ecs.update_service.assert_not_called()
     assert h.rule['State'] == 'DISABLED'
+
+
+def test_a_revert_leaves_a_newer_schedule_alone(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED')
+    h.rule['ScheduleExpression'] = REVERT_AT  # rescheduled after the rule fired
+    assert h.run({'action': 'revert'}) == {'action': 'switched_to_normal'}
+    h.events.disable_rule.assert_not_called()
+    assert h.rule['State'] == 'ENABLED'
+
+
+def test_a_failed_service_lookup_on_a_revert_is_tried_again_later(make):
+    h = make(strategy=FALLBACK, rule_state='ENABLED')
+    h.rule['ScheduleExpression'] = FIRED_AT
+    h.ecs.describe_services.side_effect = RuntimeError('throttled')
+    assert h.run({'action': 'revert'}) == {'action': 'revert_failed'}
+    assert h.rule['State'] == 'ENABLED'
+    assert h.rule['ScheduleExpression'] == REVERT_AT
+    assert 'Spot revert failed' in h.sns.publish.call_args.kwargs['Subject']
 
 
 def test_a_failed_revert_is_tried_again_later(make):
